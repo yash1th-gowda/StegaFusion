@@ -13,7 +13,7 @@ import numpy as np
 
 BLOCK_SIZE = 32
 GAP = 16
-DELTA = 4
+DELTA = 5
 CHANNEL = 0
 
 
