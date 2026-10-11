@@ -51,6 +51,7 @@ class EmbeddingState:
     embedded_frames: Optional[int] = None
     video_frames: Optional[int] = None
     output_path: Optional[Path] = None
+    encrypted_payload: Optional[bytes] = None   # exact IV + ciphertext returned by production
     error: Optional[UiError] = None
 
 
@@ -155,6 +156,16 @@ def fmt_mse(v: Optional[float]) -> str:
 
 def fmt_ssim(v: Optional[float]) -> str:
     return NOT_MEASURED if v is None else f"{v:.4f}"
+
+
+def hex_dump(data: bytes, max_bytes: int = 256, width: int = 16) -> str:
+    """Readable hex rows ('offset  xx xx ...'), truncated for large payloads."""
+    shown = data[:max_bytes]
+    rows = [f"{offset:04x}  {shown[offset:offset + width].hex(' ')}"
+            for offset in range(0, len(shown), width)]
+    if len(data) > max_bytes:
+        rows.append(f"… {len(data) - max_bytes:,} more bytes not shown")
+    return "\n".join(rows)
 
 
 # ---- Error presentation -----------------------------------------------------

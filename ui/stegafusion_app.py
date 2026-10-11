@@ -17,6 +17,8 @@ from __future__ import annotations
 import logging
 import os
 import queue
+import subprocess
+import sys
 import threading
 import time
 import uuid
@@ -29,7 +31,7 @@ from pathlib import Path
 from tkinter import filedialog, messagebox, ttk
 from typing import Optional
 
-from config.config import PathConfig, VideoConfig
+from config.config import AESConfig, PathConfig, VideoConfig
 from modules.evaluation.capacity import analyze_capacity
 from modules.pipeline.spatial_video_pipeline import (
     embed_spatial_video,
@@ -43,8 +45,7 @@ from ui.preview import (
     DIFF_AMPLIFICATION,
     bgr_to_photo,
     build_comparison,
-    make_thumbnail,
-    read_frame,
+    video_preview,
 )
 from ui.state import (
     NOT_MEASURED,
@@ -64,6 +65,7 @@ from ui.state import (
     fmt_psnr,
     fmt_seconds,
     fmt_ssim,
+    hex_dump,
     verify_recovery,
 )
 from ui.widgets import (
@@ -100,6 +102,8 @@ CAPACITY_DEBOUNCE_MS = 450
 EVENT_POLL_MS = 50
 COVER_THUMB = (340, 191)
 VIZ_THUMB = (270, 152)
+STEGO_THUMB = (240, 135)
+HEX_PREVIEW_BYTES = 256
 RECOVERED_TEXT_LIMIT = 20000
 STALE_TEMP_SECONDS = 3600
 CHANNEL_NAMES = {0: "Blue", 1: "Green", 2: "Red"}
@@ -182,6 +186,29 @@ def _set_widget_enabled(widget, enabled: bool) -> None:
         widget.set_enabled(enabled)
     else:
         widget.configure(state="normal" if enabled else "disabled")
+
+
+def _open_with_default_app(path: Path) -> None:
+    """Open a file with the operating system's default application."""
+    if hasattr(os, "startfile"):                       # Windows
+        os.startfile(str(path))
+    elif sys.platform == "darwin":
+        subprocess.Popen(["open", str(path)])
+    else:
+        subprocess.Popen(["xdg-open", str(path)])
+
+
+def _reveal_in_file_manager(path: Path) -> None:
+    """Open the containing folder (selecting the file where supported)."""
+    if hasattr(os, "startfile"):                       # Windows
+        try:
+            subprocess.Popen(["explorer", "/select,", str(path)])
+        except OSError:
+            os.startfile(str(path.parent))
+    elif sys.platform == "darwin":
+        subprocess.Popen(["open", "-R", str(path)])
+    else:
+        subprocess.Popen(["xdg-open", str(path.parent)])
 
 
 # =============================================================================
@@ -451,7 +478,50 @@ class StegaFusionApp:
         self.q_ssim = MetricTile(tiles, "SSIM", "frame 0 · grayscale")
         for i, tile in enumerate((self.q_psnr, self.q_mse, self.q_ssim)):
             tile.grid(row=0, column=i, sticky="ew", padx=3)
+        self._build_embed_extras(bottom)
         return view
+
+    def _build_embed_extras(self, bottom) -> None:
+        """Encrypted payload and stego video output panels (second row)."""
+        enc = Card(bottom, "AES-256-CBC encrypted payload")
+        enc.grid(row=1, column=0, sticky="nsew", padx=(0, 10), pady=(10, 0))
+        self.enc_save = ttk.Button(enc.header_right, text="Save…", style="Ghost.TButton",
+                                   command=self._save_payload)
+        self.enc_save.pack(side="right", padx=(6, 0))
+        self.enc_copy = ttk.Button(enc.header_right, text="Copy hex", style="Ghost.TButton",
+                                   command=self._copy_payload)
+        self.enc_copy.pack(side="right")
+        self.enc_kv = KeyValueList(enc.body, ["Plaintext", "Ciphertext", "IV", "Embedded payload"])
+        self.enc_kv.pack(fill="x")
+        self.enc_text = tk.Text(enc.body, height=9, wrap="none", bg=T.SURFACE_2, fg=T.TEXT,
+                                relief="flat", highlightthickness=1,
+                                highlightbackground=T.BORDER, font=T.mono(9), padx=10, pady=8,
+                                state="disabled", selectbackground=T.ACCENT_DIM)
+        self.enc_text.pack(fill="x", pady=(8, 0))
+        tk.Label(enc.body, bg=T.SURFACE, fg=T.DIM, font=T.ui(8), anchor="w", justify="left",
+                 text=("Exactly as returned by the production embed call: the IV followed by the "
+                       "ciphertext. Copy/Save use the full payload. The AES key is never shown.")
+                 ).pack(fill="x", pady=(4, 0))
+
+        out = Card(bottom, "Stego video output")
+        out.grid(row=1, column=1, sticky="nsew", padx=(10, 0), pady=(10, 0))
+        self.open_location_btn = ttk.Button(out.header_right, text="Open Location",
+                                            style="Ghost.TButton", command=self._open_location)
+        self.open_location_btn.pack(side="right", padx=(6, 0))
+        self.open_video_btn = ttk.Button(out.header_right, text="Open Video",
+                                         style="Ghost.TButton", command=self._open_video)
+        self.open_video_btn.pack(side="right")
+        row = tk.Frame(out.body, bg=T.SURFACE)
+        row.pack(fill="x")
+        self.stego_image = ImagePanel(row, "MIDDLE FRAME · STEGO", STEGO_THUMB)
+        self.stego_image.pack(side="left")
+        self.stego_kv = KeyValueList(row, ["Resolution", "Frames", "FPS", "File size"])
+        self.stego_kv.pack(side="left", padx=(14, 0), anchor="n")
+        tk.Label(out.body, text="OUTPUT PATH", bg=T.SURFACE, fg=T.MUTED, font=T.ui(8, "bold"),
+                 anchor="w").pack(fill="x", pady=(10, 2))
+        self.stego_path_field = ReadonlyField(out.body)
+        self.stego_path_field.pack(fill="x", ipady=3)
+        self._reset_embed_extras()
 
     # ------------------------------------------------------------ extract view
     def _build_extract_view(self, parent) -> tk.Frame:
@@ -758,8 +828,7 @@ class StegaFusionApp:
 
     @staticmethod
     def _cover_work(path: Path):
-        info = get_video_info(path)
-        return info, make_thumbnail(read_frame(path, None), COVER_THUMB)
+        return video_preview(path, COVER_THUMB)
 
     def _on_cover_loaded(self, token, out, err) -> None:
         if token != self._cover_token:
@@ -937,7 +1006,13 @@ class StegaFusionApp:
             except Exception as exc:
                 logger.exception("Frame comparison failed")
                 compare_error = str(exc)
-            self._post(self._on_embed_done, report, result, original, embed_s, comparison, compare_error)
+            stego_preview = None
+            try:
+                stego_preview = video_preview(Path(result["output_video"]), STEGO_THUMB)
+            except Exception:
+                logger.exception("Stego video preview failed")
+            self._post(self._on_embed_done, report, result, original, embed_s, comparison,
+                       compare_error, stego_preview)
         except Exception as exc:
             logger.exception("Embedding failed")
             self._post(self._on_embed_error, classify_error(exc))
@@ -964,7 +1039,8 @@ class StegaFusionApp:
         self._set_busy(False)
         self._refresh_analyze()
 
-    def _on_embed_done(self, report, result, original, embed_s, comparison, compare_error) -> None:
+    def _on_embed_done(self, report, result, original, embed_s, comparison, compare_error,
+                       stego_preview=None) -> None:
         output = Path(result["output_video"])
         sizes = result.get("packet_sizes") or []
         self.session.embedding = EmbeddingState(
@@ -972,7 +1048,7 @@ class StegaFusionApp:
             payload_bits=result["payload_bits"], packet_count=result["packet_count"],
             packet_sizes=list(sizes), embedded_bits=result["embedded_bits"],
             embedded_frames=result["embedded_frames"], video_frames=result["frames"],
-            output_path=output)
+            output_path=output, encrypted_payload=result.get("encrypted_payload"))
         self.session.metrics = MetricsState(embed_s=embed_s)
         if comparison is not None:
             self.session.metrics.psnr = comparison.psnr
@@ -1021,6 +1097,9 @@ class StegaFusionApp:
                 "The stego video was written, but the representative-frame comparison failed.",
                 detail=compare_error or "", action="The embedding itself is unaffected.", kind="runtime"))
 
+        self._render_encrypted_payload(e.secret_size, e.encrypted_payload)
+        self._render_stego_output(output, stego_preview, result)
+
         # Pre-fill the Extract view with this session's artefacts.
         self.stego_path = output
         self.ex_stego_field.set(_display_path(output))
@@ -1040,11 +1119,112 @@ class StegaFusionApp:
         for tile in (self.q_psnr, self.q_mse, self.q_ssim):
             tile.set(NOT_MEASURED)
         self._clear_visualization()
+        self._reset_embed_extras()
 
     def _clear_visualization(self) -> None:
         for panel in (self.viz_cover, self.viz_stego, self.viz_diff):
             panel.clear("Run embedding")
         self.viz_config.configure(text="")
+
+    # ------------------------------------------- encrypted payload / stego output
+    def _reset_embed_extras(self) -> None:
+        self.enc_kv.reset()
+        self._set_text_widget("The encrypted payload appears here after embedding.", T.DIM,
+                              widget=self.enc_text)
+        for button in (self.enc_copy, self.enc_save, self.open_video_btn, self.open_location_btn):
+            button.state(["disabled"])
+        self.stego_image.clear("Run embedding")
+        self.stego_kv.reset()
+        self.stego_path_field.set("")
+
+    def _render_encrypted_payload(self, plaintext_size, data) -> None:
+        self.enc_kv.reset()
+        self.enc_kv.set("Plaintext", fmt_bytes(plaintext_size))
+        if not isinstance(data, (bytes, bytearray)) or not data:
+            self.enc_kv.set("Ciphertext", NOT_MEASURED, "warn")
+            self._set_text_widget("Not available: the production embed result did not include "
+                                  "the encrypted payload.", T.WARNING, widget=self.enc_text)
+            return
+        iv_size = AESConfig.IV_SIZE
+        iv, ciphertext = bytes(data[:iv_size]), bytes(data[iv_size:])
+        self.enc_kv.set("Ciphertext", fmt_bytes(len(ciphertext)))
+        self.enc_kv.set("IV", f"{len(iv)} bytes (prepended)")
+        self.enc_kv.set("Embedded payload", f"{len(data):,} bytes = IV + ciphertext")
+        self._set_text_widget(
+            f"IV\n{iv.hex(' ')}\n\nCIPHERTEXT\n{hex_dump(ciphertext, HEX_PREVIEW_BYTES)}",
+            widget=self.enc_text)
+        self.enc_copy.state(["!disabled"])
+        self.enc_save.state(["!disabled"])
+
+    def _copy_payload(self) -> None:
+        data = self.session.embedding.encrypted_payload
+        if not data:
+            return
+        self.root.clipboard_clear()
+        self.root.clipboard_append(bytes(data).hex())
+        self.enc_copy.configure(text="Copied ✓")
+        self.root.after(1500, lambda: self.enc_copy.configure(text="Copy hex"))
+
+    def _save_payload(self) -> None:
+        data = self.session.embedding.encrypted_payload
+        if not data:
+            return
+        chosen = filedialog.asksaveasfilename(
+            title="Save encrypted payload (IV + ciphertext)", defaultextension=".bin",
+            initialfile=f"encrypted_payload_{datetime.now().strftime('%Y%m%d_%H%M%S')}.bin",
+            initialdir=str(OUTPUT_DIR) if OUTPUT_DIR.is_dir() else None,
+            filetypes=[("Binary file", "*.bin"), ("All files", "*.*")])
+        if not chosen:
+            return
+        try:
+            Path(chosen).write_bytes(bytes(data))
+        except OSError as exc:
+            logger.exception("Saving encrypted payload failed")
+            self.embed_error.show(UiError(
+                "COULD NOT SAVE PAYLOAD", "The encrypted payload file could not be written.",
+                detail=f"{type(exc).__name__}: {exc}", action="Choose a different location."))
+
+    def _render_stego_output(self, output: Path, preview, result) -> None:
+        self.stego_path_field.set(str(output.resolve()))
+        if preview is not None:
+            (fps, width, height, frames), thumb = preview
+            self.stego_image.show(bgr_to_photo(thumb))
+        else:                                             # production-reported values
+            fps, width, height, frames = (result["fps"], result["width"],
+                                          result["height"], result["frames"])
+            self.stego_image.clear("Preview unavailable")
+        try:
+            size = fmt_bytes(output.stat().st_size)
+        except OSError:
+            size = NOT_MEASURED
+        self.stego_kv.set("Resolution", f"{width} × {height}")
+        self.stego_kv.set("Frames", f"{frames:,}")
+        self.stego_kv.set("FPS", f"{fps:.2f}")
+        self.stego_kv.set("File size", size)
+        self.open_video_btn.state(["!disabled"])
+        self.open_location_btn.state(["!disabled"])
+
+    def _open_output(self, action, failure_title: str) -> None:
+        path = self.session.embedding.output_path
+        if not (path and Path(path).is_file()):
+            self.embed_error.show(UiError(
+                "STEGO VIDEO NOT FOUND", "The generated stego video no longer exists at its path.",
+                detail=str(path), action="Run the embedding again.", kind="input"))
+            return
+        try:
+            action(Path(path))
+        except Exception as exc:
+            logger.exception(failure_title)
+            self.embed_error.show(UiError(
+                failure_title, "The operating system could not complete the request.",
+                detail=f"{type(exc).__name__}: {exc}",
+                action="Open the file manually using the path shown."))
+
+    def _open_video(self) -> None:
+        self._open_output(_open_with_default_app, "COULD NOT OPEN VIDEO")
+
+    def _open_location(self) -> None:
+        self._open_output(_reveal_in_file_manager, "COULD NOT OPEN LOCATION")
 
     # ----------------------------------------------------------------- extract
     def _update_session_note(self) -> None:
@@ -1187,11 +1367,12 @@ class StegaFusionApp:
             return None
         return text
 
-    def _set_text_widget(self, text: str, color: str = T.TEXT) -> None:
-        self.rec_text.configure(state="normal", fg=color)
-        self.rec_text.delete("1.0", "end")
-        self.rec_text.insert("1.0", text)
-        self.rec_text.configure(state="disabled")
+    def _set_text_widget(self, text: str, color: str = T.TEXT, widget=None) -> None:
+        widget = widget or self.rec_text
+        widget.configure(state="normal", fg=color)
+        widget.delete("1.0", "end")
+        widget.insert("1.0", text)
+        widget.configure(state="disabled")
 
     def _set_recovered_placeholder(self) -> None:
         self.rec_file.pack_forget()

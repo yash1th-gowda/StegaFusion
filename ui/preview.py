@@ -13,6 +13,7 @@ import cv2
 import numpy as np
 
 from modules.evaluation.metrics import calculate_mse, calculate_psnr, calculate_ssim
+from modules.pipeline.spatial_video_pipeline import get_video_info
 
 DIFF_AMPLIFICATION = 40
 
@@ -44,6 +45,14 @@ def make_thumbnail(frame: np.ndarray, max_size: Tuple[int, int]) -> np.ndarray:
     scale = min(max_size[0] / w, max_size[1] / h, 1.0)
     size = (max(int(w * scale), 1), max(int(h * scale), 1))
     return cv2.resize(frame, size, interpolation=cv2.INTER_AREA)
+
+
+def video_preview(path, thumb_size: Tuple[int, int]):
+    """Production video metadata plus one middle-frame thumbnail.
+
+    Returns ((fps, width, height, frames), thumbnail_bgr).
+    """
+    return get_video_info(path), make_thumbnail(read_frame(path, None), thumb_size)
 
 
 def bgr_to_photo(frame: np.ndarray):

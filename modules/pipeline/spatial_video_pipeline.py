@@ -440,9 +440,13 @@ def embed_spatial_video(
     # PREPARE REAL ENCRYPTED PAYLOAD
     # ------------------------------------------------------
 
-    payload = prepare_spatial_payload(
+    encrypted_data = encrypt_file(
         secret_file,
         key_file,
+    )
+
+    payload = create_payload_packet(
+        encrypted_data
     )
 
     payload_bits = len(payload)
@@ -633,6 +637,7 @@ def embed_spatial_video(
         ],
         "embedded_frames": embedded_frames,
         "output_video": output_video,
+        "encrypted_payload": encrypted_data,
     }
 
 
