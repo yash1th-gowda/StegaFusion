@@ -9,6 +9,12 @@ to the extremely dark first frame or occurs throughout the
 video.
 """
 
+
+# Standalone diagnostic script, not a pytest regression test.
+# Its test_*() helpers take arguments that main() supplies
+# manually, so pytest must not collect this module.
+# Run it directly:  python -m tests.<this_module>
+__test__ = False
 from pathlib import Path
 
 import cv2

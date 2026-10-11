@@ -18,6 +18,12 @@ Expected:
 No production steganography algorithm is modified.
 """
 
+
+# Standalone diagnostic script, not a pytest regression test.
+# Its test_*() helpers take arguments that main() supplies
+# manually, so pytest must not collect this module.
+# Run it directly:  python -m tests.<this_module>
+__test__ = False
 from modules.steganography.multiframe_packet import (
     create_packet,
     parse_packet,
