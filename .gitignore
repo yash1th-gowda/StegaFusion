@@ -28,3 +28,20 @@ Thumbs.db
 
 # Large demo media
 input/cover_video/*.mp4
+
+# Python test cache
+.pytest_cache/
+
+# Virtual environments (additional)
+.venv-*/
+
+# Backup directories
+backups/
+
+# Temporary reports and patches
+pytest_affected_tests.txt
+review_patch.txt
+*.patch
+
+# Generated archives
+*.zip

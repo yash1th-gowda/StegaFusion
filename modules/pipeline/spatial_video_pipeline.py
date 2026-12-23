@@ -65,8 +65,11 @@ from pathlib import Path
 
 import cv2
 
+from config.config import EmbeddingConfig
+
 from modules.crypto.aes_decrypt import decrypt_file
 from modules.crypto.aes_encrypt import encrypt_file
+from modules.crypto.key_manager import load_key
 
 from modules.steganography.payload import (
     binary_to_bytes,
@@ -83,6 +86,7 @@ from modules.steganography.spatial.paired_block import (
     calculate_capacity,
     embed_payload,
     extract_payload,
+    get_adaptive_block_pairs,
 )
 
 from modules.steganography.multiframe_payload import (
@@ -387,6 +391,7 @@ def embed_spatial_video(
     block_size: int = BLOCK_SIZE,
     delta: int = DELTA,
     gap: int = GAP,
+    adaptive: bool = None,
 ):
     """
     Create a multi-frame MP4V stego video.
@@ -462,6 +467,16 @@ def embed_spatial_video(
     packet_count = len(packets)
 
     # ------------------------------------------------------
+    # DETERMINE ADAPTIVE MODE
+    # ------------------------------------------------------
+
+    if adaptive is None:
+        adaptive = EmbeddingConfig.ADAPTIVE_MODE
+
+    # Load AES key for adaptive selection key derivation
+    aes_key = load_key(key_file.name) if adaptive else None
+
+    # ------------------------------------------------------
     # OPEN COVER VIDEO
     # ------------------------------------------------------
 
@@ -500,15 +515,60 @@ def embed_spatial_video(
         )
     )
 
-    if packet_count > frame_count:
-        cap.release()
+    # Pre-compute adaptive capacity if needed
+    if adaptive:
+        # Read first frame to compute adaptive capacity
+        success, first_frame = cap.read()
+        if not success:
+            cap.release()
+            raise RuntimeError("Unable to read first frame for adaptive capacity check")
 
-        raise ValueError(
-            "Video does not contain enough frames "
-            "for the complete payload.\n"
-            f"Required frames : {packet_count}\n"
-            f"Available frames: {frame_count}"
-        )
+        # Rewind
+        cap.set(cv2.CAP_PROP_POS_FRAMES, 0)
+
+        # Compute adaptive block pairs for first frame
+        try:
+            ordered_pairs, _, _ = get_adaptive_block_pairs(
+                first_frame,
+                aes_key,
+                block_size=block_size,
+                gap=gap,
+                method=EmbeddingConfig.COMPLEXITY_METHOD,
+                keep_fraction=EmbeddingConfig.COMPLEXITY_KEEP_FRACTION,
+            )
+            adaptive_capacity = len(ordered_pairs)
+        except Exception as e:
+            cap.release()
+            raise RuntimeError(f"Adaptive capacity computation failed: {e}")
+
+        if packet_count > frame_count:
+            cap.release()
+            raise ValueError(
+                "Video does not contain enough frames "
+                "for the complete payload.\n"
+                f"Required frames : {packet_count}\n"
+                f"Available frames: {frame_count}"
+            )
+
+        # Check each packet fits in adaptive capacity
+        for i, packet in enumerate(packets):
+            if len(packet) > adaptive_capacity:
+                cap.release()
+                raise ValueError(
+                    "Frame packet exceeds adaptive spatial capacity.\n"
+                    f"Packet   : {len(packet)} bits\n"
+                    f"Adaptive Capacity: {adaptive_capacity} bits"
+                )
+    else:
+        # Fixed mode capacity check
+        if packet_count > frame_count:
+            cap.release()
+            raise ValueError(
+                "Video does not contain enough frames "
+                "for the complete payload.\n"
+                f"Required frames : {packet_count}\n"
+                f"Available frames: {frame_count}"
+            )
 
     # ------------------------------------------------------
     # OUTPUT VIDEO
@@ -560,49 +620,69 @@ def embed_spatial_video(
                     frame_index
                 ]
 
-                capacity = get_spatial_capacity(
-                    frame,
-                    block_size=block_size,
-                    gap=gap,
-                )
+                if adaptive:
+                    # Generate adaptive block pairs for this frame
+                    ordered_pairs, _, _ = get_adaptive_block_pairs(
+                        frame,
+                        aes_key,
+                        block_size=block_size,
+                        gap=gap,
+                        method=EmbeddingConfig.COMPLEXITY_METHOD,
+                        keep_fraction=EmbeddingConfig.COMPLEXITY_KEEP_FRACTION,
+                    )
+                    capacity = len(ordered_pairs)
 
-                if len(packet) > capacity:
+                    if len(packet) > capacity:
+                        raise ValueError(
+                            "Frame packet exceeds adaptive spatial capacity.\n"
+                            f"Frame    : {frame_index}\n"
+                            f"Packet   : {len(packet)} bits\n"
+                            f"Capacity : {capacity} bits"
+                        )
 
-                    raise ValueError(
-                        "Frame packet exceeds "
-                        "spatial capacity.\n"
-                        f"Frame    : {frame_index}\n"
-                        f"Packet   : {len(packet)} bits\n"
-                        f"Capacity : {capacity} bits"
+                    stego_frame, embedded = embed_payload(
+                        frame,
+                        packet,
+                        block_size=block_size,
+                        delta=delta,
+                        gap=gap,
+                        ordered_pairs=ordered_pairs,
+                    )
+                else:
+                    # Fixed mode (baseline)
+                    capacity = get_spatial_capacity(
+                        frame,
+                        block_size=block_size,
+                        gap=gap,
                     )
 
-                stego_frame, embedded = (
-                    embed_spatial_frame(
+                    if len(packet) > capacity:
+                        raise ValueError(
+                            "Frame packet exceeds "
+                            "spatial capacity.\n"
+                            f"Frame    : {frame_index}\n"
+                            f"Packet   : {len(packet)} bits\n"
+                            f"Capacity : {capacity} bits"
+                        )
+
+                    stego_frame, embedded = embed_spatial_frame(
                         frame,
                         packet,
                         block_size=block_size,
                         delta=delta,
                         gap=gap,
                     )
-                )
 
-                writer.write(
-                    stego_frame
-                )
-
+                writer.write(stego_frame)
                 embedded_bits += embedded
                 embedded_frames += 1
 
             else:
-
-                writer.write(
-                    frame
-                )
+                writer.write(frame)
 
             frame_index += 1
 
     finally:
-
         cap.release()
         writer.release()
 
@@ -616,7 +696,6 @@ def embed_spatial_video(
     )
 
     if embedded_bits != expected_bits:
-
         raise RuntimeError(
             "Not all frame packet bits were embedded.\n"
             f"Expected: {expected_bits}\n"
@@ -638,6 +717,7 @@ def embed_spatial_video(
         "embedded_frames": embedded_frames,
         "output_video": output_video,
         "encrypted_payload": encrypted_data,
+        "adaptive_mode": adaptive,
     }
 
 
@@ -726,9 +806,9 @@ def extract_frame_packet(
     original_frame,
     received_frame,
     block_size: int = BLOCK_SIZE,
-    delta
-    : int = DELTA,
+    delta: int = DELTA,
     gap: int = GAP,
+    ordered_pairs: list = None,
 ):
     """
     Extract exactly one multi-frame packet.
@@ -738,13 +818,26 @@ def extract_frame_packet(
     extracts exactly HEADER_BITS + chunk_length bits.
 
     This is required for the final shorter packet.
+
+    Args:
+        original_frame: Original cover frame (BGR uint8)
+        received_frame: Received stego frame (BGR uint8)
+        block_size: Block size in pixels
+        delta: Embedding strength
+        gap: Gap between paired blocks
+        ordered_pairs: Optional pre-computed ordered block pairs for adaptive mode.
+                       If None, uses fixed sequential order (baseline mode).
     """
 
-    capacity = get_spatial_capacity(
-        original_frame,
-        block_size=block_size,
-        gap=gap,
-    )
+    if ordered_pairs is not None:
+        pairs = ordered_pairs
+        capacity = len(pairs)
+    else:
+        capacity = get_spatial_capacity(
+            original_frame,
+            block_size=block_size,
+            gap=gap,
+        )
 
     if capacity < 64:
         raise ValueError(
@@ -753,12 +846,13 @@ def extract_frame_packet(
             "Required: 64"
         )
 
-    header_bits = extract_spatial_payload(
+    header_bits = extract_payload(
         original_frame,
         received_frame,
         64,
         block_size=block_size,
         gap=gap,
+        ordered_pairs=ordered_pairs,
     )
 
     if len(header_bits) != 64:
@@ -812,12 +906,13 @@ def extract_frame_packet(
             f"Capacity: {capacity}"
         )
 
-    packet_bits = extract_spatial_payload(
+    packet_bits = extract_payload(
         original_frame,
         received_frame,
         packet_length,
         block_size=block_size,
         gap=gap,
+        ordered_pairs=ordered_pairs,
     )
 
     if len(packet_bits) != packet_length:
@@ -993,7 +1088,7 @@ def recover_secret_file(
 # EXTRACT SPATIAL VIDEO
 # ==========================================================
 
-def extract_spatial_video(
+def extract_spatial_video_legacy(
     cover_video: Path,
     stego_video: Path,
     key_file: Path,
@@ -1004,6 +1099,14 @@ def extract_spatial_video(
     gap: int = GAP,
 ):
     """
+    ORIGINAL all-frames-in-memory implementation, retained
+    unchanged for comparison with the streaming
+    extract_spatial_video() below.
+
+    Decodes every frame of both videos into memory
+    (about 11.9 MB per 1080p frame pair), so peak memory
+    grows linearly with video length.
+
     Recover the secret file from a multi-frame MP4V
     stego video.
 
@@ -1072,6 +1175,402 @@ def extract_spatial_video(
             recovered_data
         ),
         "output_file": output_file,
+    }
+
+
+# ==========================================================
+# STREAMING EXTRACTION
+# ==========================================================
+
+def _open_capture(
+    video_path: Path,
+):
+    """
+    Open a video for sequential reading.
+    """
+
+    cap = cv2.VideoCapture(
+        str(video_path)
+    )
+
+    if not cap.isOpened():
+
+        cap.release()
+
+        raise RuntimeError(
+            f"Unable to open video: "
+            f"{video_path}"
+        )
+
+    return cap
+
+
+def _drain_frame_count(
+    cap,
+) -> int:
+    """
+    Decode (without retrieving) every remaining frame and
+    return how many there were. No frame data is kept.
+    """
+
+    remaining = 0
+
+    while cap.grab():
+        remaining += 1
+
+    return remaining
+
+
+def recover_secret_file_streaming(
+    cover_video: Path,
+    stego_video: Path,
+    key_file: Path,
+    output_file: Path,
+    block_size: int = BLOCK_SIZE,
+    delta: int = DELTA,
+    gap: int = GAP,
+    adaptive: bool = None,
+):
+    """
+    Streaming counterpart of recover_secret_file().
+
+    The cover and stego videos are read in lockstep, one
+    frame pair at a time. Only the frame pairs that carry
+    packets (frame 0 .. total_chunks - 1) are retrieved and
+    passed to the unchanged extract_frame_packet(); no frame
+    list is ever built, so memory does not grow with video
+    length.
+
+    The remaining frames are then decoded with grab() (no
+    frame data is kept) only to preserve the original
+    check that both videos have the same frame count.
+
+    Args:
+        adaptive: Enable adaptive mode. If None, uses EmbeddingConfig.ADAPTIVE_MODE.
+
+    Returns
+    -------
+    tuple
+        (recovered_data, stats) where stats is a dict with
+        packets_extracted, frames_read_for_packets and
+        frames_scanned_per_video.
+    """
+
+    if adaptive is None:
+        adaptive = EmbeddingConfig.ADAPTIVE_MODE
+
+    # Load AES key for adaptive selection key derivation
+    aes_key = load_key(key_file.name) if adaptive else None
+
+    cover_cap = None
+    stego_cap = None
+
+    try:
+
+        cover_cap = _open_capture(
+            cover_video
+        )
+
+        stego_cap = _open_capture(
+            stego_video
+        )
+
+        # --------------------------------------------------
+        # FIRST FRAME PAIR
+        # --------------------------------------------------
+
+        ok_cover, original_frame = cover_cap.read()
+
+        if not ok_cover:
+            raise RuntimeError(
+                f"No frames decoded from: "
+                f"{cover_video}"
+            )
+
+        ok_stego, received_frame = stego_cap.read()
+
+        if not ok_stego:
+            raise RuntimeError(
+                f"No frames decoded from: "
+                f"{stego_video}"
+            )
+
+        if adaptive:
+            ordered_pairs, _, _ = get_adaptive_block_pairs(
+                original_frame,
+                aes_key,
+                block_size=block_size,
+                gap=gap,
+                method=EmbeddingConfig.COMPLEXITY_METHOD,
+                keep_fraction=EmbeddingConfig.COMPLEXITY_KEEP_FRACTION,
+            )
+        else:
+            ordered_pairs = None
+
+        first_packet_bits = extract_frame_packet(
+            original_frame,
+            received_frame,
+            block_size=block_size,
+            delta=delta,
+            gap=gap,
+            ordered_pairs=ordered_pairs,
+        )
+
+        first_parsed = parse_packet(
+            first_packet_bits
+        )
+
+        total_chunks = (
+            first_parsed.total_chunks
+        )
+
+        if total_chunks <= 0:
+            raise ValueError(
+                "Invalid total chunk count."
+            )
+
+        packets = [
+            first_packet_bits
+        ]
+
+        frame_index = 1
+
+        # --------------------------------------------------
+        # REMAINING PACKET FRAMES (LOCKSTEP)
+        # --------------------------------------------------
+
+        while len(packets) < total_chunks:
+
+            ok_cover, original_frame = cover_cap.read()
+            ok_stego, received_frame = stego_cap.read()
+
+            if not (ok_cover and ok_stego):
+
+                # One or both videos ended early. Count both
+                # videos exactly so the original error
+                # messages are reproduced.
+                read_so_far = len(packets)
+
+                cover_total = read_so_far
+
+                if ok_cover:
+                    cover_total += (
+                        1 + _drain_frame_count(cover_cap)
+                    )
+
+                stego_total = read_so_far
+
+                if ok_stego:
+                    stego_total += (
+                        1 + _drain_frame_count(stego_cap)
+                    )
+
+                if cover_total != stego_total:
+                    raise ValueError(
+                        "Original and received videos "
+                        "have different frame counts.\n"
+                        f"Original : {cover_total}\n"
+                        f"Received : {stego_total}"
+                    )
+
+                raise ValueError(
+                    "Stego video does not contain "
+                    "enough frames for all chunks.\n"
+                    f"Required: {total_chunks}\n"
+                    f"Available: {cover_total}"
+                )
+
+            if adaptive:
+                ordered_pairs, _, _ = get_adaptive_block_pairs(
+                    original_frame,
+                    aes_key,
+                    block_size=block_size,
+                    gap=gap,
+                    method=EmbeddingConfig.COMPLEXITY_METHOD,
+                    keep_fraction=EmbeddingConfig.COMPLEXITY_KEEP_FRACTION,
+                )
+            else:
+                ordered_pairs = None
+
+            packets.append(
+                extract_frame_packet(
+                    original_frame,
+                    received_frame,
+                    block_size=block_size,
+                    delta=delta,
+                    gap=gap,
+                    ordered_pairs=ordered_pairs,
+                )
+            )
+
+            frame_index += 1
+
+        # Release the last frame pair before the drain.
+        original_frame = None
+        received_frame = None
+
+        # --------------------------------------------------
+        # FRAME-COUNT CHECK (NO FRAMES RETAINED)
+        # --------------------------------------------------
+
+        cover_total = total_chunks + _drain_frame_count(
+            cover_cap
+        )
+
+        stego_total = total_chunks + _drain_frame_count(
+            stego_cap
+        )
+
+        if cover_total != stego_total:
+            raise ValueError(
+                "Original and received videos "
+                "have different frame counts.\n"
+                f"Original : {cover_total}\n"
+                f"Received : {stego_total}"
+            )
+
+    finally:
+
+        if cover_cap is not None:
+            cover_cap.release()
+
+        if stego_cap is not None:
+            stego_cap.release()
+
+    # ------------------------------------------------------
+    # RECONSTRUCT PAYLOAD (UNCHANGED LOGIC)
+    # ------------------------------------------------------
+
+    payload = parse_frame_packets(
+        packets
+    )
+
+    payload_length, encrypted_bits = (
+        parse_payload_packet(
+            payload
+        )
+    )
+
+    if payload_length % 8 != 0:
+
+        raise ValueError(
+            "Recovered payload length is "
+            "not byte-aligned."
+        )
+
+    encrypted_data = binary_to_bytes(
+        encrypted_bits
+    )
+
+    recovered_data = decrypt_file(
+        encrypted_data,
+        Path(key_file),
+    )
+
+    output_file = Path(
+        output_file
+    )
+
+    output_file.parent.mkdir(
+        parents=True,
+        exist_ok=True,
+    )
+
+    write_file(
+        output_file,
+        recovered_data,
+    )
+
+    stats = {
+        "packets_extracted": len(packets),
+        "frames_read_for_packets": total_chunks,
+        "frames_scanned_per_video": cover_total,
+    }
+
+    return recovered_data, stats
+
+
+def extract_spatial_video(
+    cover_video: Path,
+    stego_video: Path,
+    key_file: Path,
+    output_file: Path,
+    payload_bits: int = None,
+    block_size: int = BLOCK_SIZE,
+    delta: int = DELTA,
+    gap: int = GAP,
+    adaptive: bool = None,
+):
+    """
+    Recover the secret file from a multi-frame MP4V
+    stego video using streaming (frame-by-frame) extraction.
+
+    The original cover video is required as the
+    extraction reference.
+
+    Same signature and same recovered result as the
+    original implementation (kept as
+    extract_spatial_video_legacy), but the videos are read
+    in lockstep and only the frames that carry packets are
+    held in memory, one pair at a time.
+
+    payload_bits is retained for API compatibility
+    with the previous single-frame pipeline.
+    """
+
+    cover_video = Path(
+        cover_video
+    )
+
+    stego_video = Path(
+        stego_video
+    )
+
+    key_file = Path(
+        key_file
+    )
+
+    output_file = Path(
+        output_file
+    )
+
+    if not cover_video.exists():
+        raise FileNotFoundError(
+            f"Cover video not found: "
+            f"{cover_video}"
+        )
+
+    if not stego_video.exists():
+        raise FileNotFoundError(
+            f"Stego video not found: "
+            f"{stego_video}"
+        )
+
+    if not key_file.exists():
+        raise FileNotFoundError(
+            f"AES key not found: "
+            f"{key_file}"
+        )
+
+    recovered_data, stats = recover_secret_file_streaming(
+        cover_video,
+        stego_video,
+        key_file,
+        output_file,
+        block_size=block_size,
+        delta=delta,
+        gap=gap,
+        adaptive=adaptive,
+    )
+
+    return {
+        "payload_bits": payload_bits,
+        "recovered_bytes": len(
+            recovered_data
+        ),
+        "output_file": output_file,
+        "adaptive_mode": adaptive if adaptive is not None else EmbeddingConfig.ADAPTIVE_MODE,
+        **stats,
     }
 
 

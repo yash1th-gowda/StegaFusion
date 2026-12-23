@@ -118,6 +118,13 @@ class EmbeddingConfig:
     LSB_BITS: int = 1
     MAX_PAYLOAD_PERCENTAGE: float = 0.30
 
+    # Adaptive mode configuration
+    ADAPTIVE_MODE: bool = False                    # Enable content-adaptive paired-block selection
+    COMPLEXITY_KEEP_FRACTION: float = 0.5          # Fraction of highest-complexity block pairs to keep
+    COMPLEXITY_METHOD: str = "gradient_variance"   # "gradient_variance" | "local_variance"
+    ADAPTIVE_SALT: bytes = b"StegaFusion-Adaptive-Selection-v1"  # Fixed salt for key derivation
+    ADAPTIVE_KEY_LENGTH: int = 32                  # Bytes for SplitMix64 seed
+
 
 # ==========================================================
 # DEBUG CONFIGURATION

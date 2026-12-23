@@ -74,12 +74,20 @@ def calculate_ssim(
     """
     Structural Similarity Index.
     """
-
-    return structural_similarity(
-        original,
-        reconstructed,
-        data_range=255
-    )
+    # Handle both grayscale and color images
+    if original.ndim == 3 and original.shape[2] == 3:
+        return structural_similarity(
+            original,
+            reconstructed,
+            data_range=255,
+            channel_axis=2
+        )
+    else:
+        return structural_similarity(
+            original,
+            reconstructed,
+            data_range=255
+        )
 
 
 # ==========================================================
